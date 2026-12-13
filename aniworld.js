@@ -1,0 +1,272 @@
+const mangayomiSources = [{
+    "name": "AniWorld (neu)",
+    "lang": "de",
+    "baseUrl": "https://aniworld.to",
+    "apiUrl": "",
+    "iconUrl": "https://aniworld.to/favicon-96x96.png",
+    "typeSource": "single",
+    "itemType": 1,
+    "isNsfw": false,
+    "version": "1.0.1",
+    "dateFormat": "",
+    "dateFormatLocale": "",
+    "pkgPath": "anime/src/de/aniworld_neu.js"
+}];
+
+class DefaultExtension extends MProvider {
+    constructor() {
+        super();
+        this.client = new Client();
+    }
+
+    getHeaders(url) {
+        return { "Referer": this.source.baseUrl + "/" };
+    }
+
+    abs(path) {
+        if (!path) return "";
+        if (path.startsWith("http")) return path;
+        return this.source.baseUrl + (path.startsWith("/") ? "" : "/") + path;
+    }
+
+    // Alte URLs (/anime/stream/slug/...) auf neue Struktur abbilden und Slug liefern
+    slugOf(url) {
+        const m = url.replace(/^https?:\/\/[^/]+/, "").replace("/anime/stream/", "/anime/").match(/\/anime\/([^/?#]+)/);
+        return m ? m[1] : url;
+    }
+
+    poster(id) {
+        return `${this.source.baseUrl}/media/images/channel/desktop/${id}?format=jpg`;
+    }
+
+    async getPopular(page) {
+        const res = await this.client.get(this.source.baseUrl + "/beliebte-animes");
+        const doc = new Document(res.body);
+        const list = [];
+        const seen = {};
+        for (const a of doc.select("a.show-card")) {
+            const slug = this.slugOf(a.attr("href"));
+            if (seen[slug]) continue;
+            seen[slug] = true;
+            const img = a.selectFirst("img");
+            list.push({
+                name: img ? img.attr("alt") : a.text.trim(),
+                imageUrl: img ? this.abs(img.attr("data-src") || img.attr("src")) : "",
+                link: `${this.source.baseUrl}/anime/${slug}`
+            });
+        }
+        return { list: list, hasNextPage: false };
+    }
+
+    get supportsLatest() {
+        return true;
+    }
+
+    async getLatestUpdates(page) {
+        const res = await this.client.get(this.source.baseUrl + "/neue-episoden");
+        const doc = new Document(res.body);
+        const seen = {};
+        const items = [];
+        for (const a of doc.select("a[href*='/episode-']")) {
+            const slug = this.slugOf(a.attr("href"));
+            const name = a.text.trim();
+            if (!name || seen[slug]) continue;
+            seen[slug] = true;
+            items.push({ slug, name });
+            if (items.length >= 40) break;
+        }
+        // Cover über die Such-API nachladen
+        const list = await Promise.all(items.map(async (it) => {
+            let imageUrl = "";
+            try {
+                const r = await this.client.get(`${this.source.baseUrl}/api/search/suggest?term=${encodeURIComponent(it.name)}`, { "Accept": "application/json" });
+                const hit = (JSON.parse(r.body).shows || []).find(s => s.url === `/anime/${it.slug}`);
+                if (hit) imageUrl = this.poster(hit.poster);
+            } catch (e) { }
+            return { name: it.name, imageUrl, link: `${this.source.baseUrl}/anime/${it.slug}` };
+        }));
+        return { list: list, hasNextPage: false };
+    }
+
+    async search(query, page, filters) {
+        const res = await this.client.get(
+            `${this.source.baseUrl}/api/search/suggest?term=${encodeURIComponent(query)}`,
+            { "Accept": "application/json" });
+        const shows = JSON.parse(res.body).shows || [];
+        return {
+            list: shows.map(s => ({ name: s.name, imageUrl: this.poster(s.poster), link: this.abs(s.url) })),
+            hasNextPage: false
+        };
+    }
+
+    parseEpisodes(doc, seasonNum) {
+        const eps = [];
+        for (const row of doc.select("tr.episode-row")) {
+            const onclick = row.attr("onclick") || "";
+            const m = onclick.match(/'([^']+)'/);
+            if (!m) continue;
+            const num = (row.selectFirst("th.episode-number-cell") || {}).text || "";
+            const ger = row.selectFirst(".episode-title-ger");
+            const eng = row.selectFirst(".episode-title-eng");
+            let title = ger ? ger.text.trim() : "";
+            if (!title && eng) title = eng.text.trim();
+            const prefix = seasonNum === 0 ? `Film ${num.trim()}` : `Staffel ${seasonNum} Folge ${num.trim()}`;
+            eps.push({ name: title ? `${prefix} : ${title}` : prefix, url: this.abs(m[1]) });
+        }
+        return eps;
+    }
+
+    async getDetail(url) {
+        const slug = this.slugOf(url);
+        const base = `${this.source.baseUrl}/anime/${slug}`;
+        const res = await this.client.get(base);
+        const doc = new Document(res.body);
+
+        const title = (doc.selectFirst("h1.series-hero__title") || {}).text || slug;
+        const img = doc.selectFirst(".series-hero__poster img");
+        const desc = doc.selectFirst("[data-desc-body]");
+        const genre = doc.select(".series-hero__genres a.series-genre-tag").map(e => e.text.trim()).filter(g => g);
+
+        const seasons = doc.select("#season-nav a[data-season-pill]").map(a => ({
+            num: parseInt(a.attr("data-season-pill")),
+            href: this.abs(a.attr("href"))
+        }));
+        // Reguläre Staffeln zuerst, Filme (Staffel 0) zuletzt
+        seasons.sort((x, y) => (x.num === 0 ? 1e6 : x.num) - (y.num === 0 ? 1e6 : y.num));
+
+        let episodes = [];
+        if (seasons.length === 0) {
+            episodes = this.parseEpisodes(doc, 1);
+        } else {
+            const pages = await Promise.all(seasons.map(s => this.client.get(s.href)));
+            seasons.forEach((s, i) => {
+                episodes = episodes.concat(this.parseEpisodes(new Document(pages[i].body), s.num));
+            });
+        }
+        episodes.reverse();
+
+        return {
+            name: title.trim(),
+            imageUrl: img ? this.abs(img.attr("data-src") || img.attr("src")) : "",
+            description: desc ? desc.text.trim() : "",
+            genre: genre,
+            status: 5,
+            link: base,
+            episodes: episodes
+        };
+    }
+
+    async resolveRedirect(path) {
+        const c = new Client({ "useDartHttpClient": true, "followRedirects": false });
+        const r = await c.get(this.abs(path), { "Referer": this.source.baseUrl + "/" });
+        const h = r.headers || {};
+        const loc = h.location || h.Location || null;
+        if (!loc && r.body && r.body.includes("frameBridge")) throw new Error("GATE");
+        return loc;
+    }
+
+    async vidmoly(url, prefix) {
+        const r = await this.client.get(url, { "Referer": this.source.baseUrl + "/" });
+        const m = r.body.match(/file\s*:\s*["']([^"']+\.m3u8[^"']*)["']/);
+        if (!m) return [];
+        return [{
+            url: m[1], originalUrl: m[1], quality: `${prefix}Vidmoly`,
+            headers: { "Referer": "https://vidmoly.net/", "Origin": "https://vidmoly.net" }
+        }];
+    }
+
+    async extract(host, url, prefix) {
+        const h = host.toLowerCase();
+        if (h.includes("voe")) return (await voeExtractor(url, prefix)) || [];
+        if (h.includes("filemoon")) return (await filemoonExtractor(url, prefix, "")) || [];
+        if (h.includes("dood")) return (await doodExtractor(url, prefix)) || [];
+        if (h.includes("vidmoly")) return await this.vidmoly(url, prefix);
+        if (h.includes("streamtape")) return (await streamTapeExtractor(url, prefix)) || [];
+        return [];
+    }
+
+    async getVideoList(url) {
+        url = this.abs(url.replace(/^https?:\/\/[^/]+/, "").replace("/anime/stream/", "/anime/"));
+        const res = await this.client.get(url);
+        const doc = new Document(res.body);
+        const prefLang = new SharedPreferences().get("preferred_lang") || "Synchron";
+        const prefHost = new SharedPreferences().get("preferred_host") || "VOE";
+
+        const entries = doc.select("button.hb-host-item").map(b => ({
+            host: b.attr("data-provider-name") || "",
+            lang: b.attr("data-language-label") || "",
+            play: b.attr("data-play-url") || ""
+        })).filter(e => e.play);
+
+        // Nur unterstützte Hoster, bevorzugte zuerst
+        const supported = ["voe", "filemoon", "dood", "vidmoly", "streamtape"];
+        const score = e => (e.lang.includes(prefLang) ? 0 : 2) + (e.host.toLowerCase() === prefHost.toLowerCase() ? 0 : 1);
+        const candidates = entries
+            .filter(e => supported.some(s => e.host.toLowerCase().includes(s)))
+            .sort((a, b) => score(a) - score(b));
+
+        // AniWorld begrenzt die Weiterleitungen pro Verbindung (danach Captcha).
+        // Deshalb nacheinander abfragen und beim ersten funktionierenden Hoster aufhören.
+        const maxTries = parseInt(new SharedPreferences().get("max_hosts") || "2");
+        let tries = 0;
+        for (const e of candidates) {
+            if (tries >= maxTries) break;
+            tries++;
+            let target;
+            try {
+                target = await this.resolveRedirect(e.play);
+            } catch (err) {
+                if (String(err.message || err).includes("GATE")) {
+                    throw new Error("AniWorld verlangt eine Bestätigung (Captcha). Bitte über 'Webview' die Folge öffnen, einen Hoster anklicken, die Prüfung lösen und dann erneut versuchen.");
+                }
+                continue;
+            }
+            if (!target) continue;
+            try {
+                const langShort = e.lang.replace("Deutsch · Synchron", "DUB").replace("Deutsch · Untertitel", "GerSub").replace("Englisch · Untertitel", "EngSub");
+                const vids = await this.extract(e.host, target, `${langShort} - `);
+                if (vids && vids.length) return vids;
+            } catch (err) { }
+        }
+        return [];
+    }
+
+    getFilterList() {
+        return [];
+    }
+
+    getSourcePreferences() {
+        return [
+            {
+                key: "preferred_lang",
+                listPreference: {
+                    title: "Bevorzugte Sprache",
+                    summary: "",
+                    valueIndex: 0,
+                    entries: ["Deutsch (Dub)", "Deutsche Untertitel", "Englische Untertitel"],
+                    entryValues: ["Deutsch · Synchron", "Deutsch · Untertitel", "Englisch · Untertitel"]
+                }
+            },
+            {
+                key: "preferred_host",
+                listPreference: {
+                    title: "Bevorzugter Hoster",
+                    summary: "",
+                    valueIndex: 0,
+                    entries: ["VOE", "Filemoon", "Vidmoly", "Doodstream"],
+                    entryValues: ["VOE", "Filemoon", "Vidmoly", "Doodstream"]
+                }
+            },
+            {
+                key: "max_hosts",
+                listPreference: {
+                    title: "Max. Hoster pro Folge",
+                    summary: "Weniger = seltener Captcha",
+                    valueIndex: 1,
+                    entries: ["1", "2", "3"],
+                    entryValues: ["1", "2", "3"]
+                }
+            }
+        ];
+    }
+}

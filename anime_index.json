@@ -1,0 +1,24 @@
+[
+  {
+    "name": "AniWorld (neu)",
+    "id": 1874362091,
+    "baseUrl": "https://aniworld.to",
+    "lang": "de",
+    "typeSource": "single",
+    "iconUrl": "https://aniworld.to/favicon-96x96.png",
+    "dateFormat": "",
+    "dateFormatLocale": "",
+    "isNsfw": false,
+    "hasCloudflare": false,
+    "sourceCodeUrl": "https://raw.githubusercontent.com/Aaronreitz/namine-anime/main/aniworld.js",
+    "apiUrl": "",
+    "version": "1.0.1",
+    "isManga": false,
+    "itemType": 1,
+    "isFullData": false,
+    "appMinVerReq": "0.5.0",
+    "additionalParams": "",
+    "sourceCodeLanguage": 1,
+    "notes": ""
+  }
+]
