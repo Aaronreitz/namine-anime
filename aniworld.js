@@ -7,7 +7,7 @@ const mangayomiSources = [{
     "typeSource": "single",
     "itemType": 1,
     "isNsfw": false,
-    "version": "1.0.1",
+    "version": "1.0.2",
     "dateFormat": "",
     "dateFormatLocale": "",
     "pkgPath": "anime/src/de/aniworld_neu.js"
@@ -175,9 +175,58 @@ class DefaultExtension extends MProvider {
         }];
     }
 
+    // Base64 without atob: QuickJS in Mangayomi has no browser globals.
+    b64decode(s) {
+        const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        s = s.replace(/[^A-Za-z0-9+/]/g, "");
+        let out = "", buf = 0, bits = 0;
+        for (const c of s) {
+            buf = (buf << 6) | chars.indexOf(c);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out += String.fromCharCode((buf >> bits) & 0xff);
+            }
+        }
+        return out;
+    }
+
+    // Own VOE decoder: Mangayomi's built-in one expects the loader script directly
+    // after the JSON payload, but VOE now puts another script in between (Dec 2026).
+    async voe(url, prefix) {
+        let res = await this.client.get(url);
+        let body = res.body;
+        const jump = body.match(/window\.location\.href = '([^']+)'/);
+        if (jump && body.includes("typeof localStorage")) {
+            url = jump[1];
+            body = (await this.client.get(url)).body;
+        }
+        const payload = body.match(/<script type="application\/json">([\s\S]*?)<\/script>/);
+        const loaderSrc = body.match(/<script[^>]*src="([^"]*\/loader[^"]*)"/);
+        if (!payload || !loaderSrc) return [];
+        const origin = url.match(/^https?:\/\/[^/]+/)[0];
+        const loaderUrl = loaderSrc[1].startsWith("http") ? loaderSrc[1] : origin + loaderSrc[1];
+        const loader = (await this.client.get(loaderUrl)).body;
+        const table = loader.match(/\[(?:'\W{2}'\s*(?:,\s*|\])){1,9}/);
+        if (!table) return [];
+        const markers = (table[0].match(/'([^']+)'/g) || []).map(m => m.slice(1, -1));
+
+        let enc = JSON.parse(payload[1])[0].replace(/[a-zA-Z]/g, c => {
+            const base = c <= "Z" ? 65 : 97;
+            return String.fromCharCode((c.charCodeAt(0) - base + 13) % 26 + base);
+        });
+        for (const m of markers) enc = enc.split(m).join("");
+        const shifted = this.b64decode(enc);
+        const reversed = shifted.split("").map(c => String.fromCharCode(c.charCodeAt(0) - 3)).reverse().join("");
+        const data = JSON.parse(this.b64decode(reversed));
+        const src = data.source || data.file || data.direct_access_url;
+        if (!src) return [];
+        return [{ url: src, originalUrl: src, quality: `${prefix}VOE`, headers: { "Referer": origin + "/" } }];
+    }
+
     async extract(host, url, prefix) {
         const h = host.toLowerCase();
-        if (h.includes("voe")) return (await voeExtractor(url, prefix)) || [];
+        if (h.includes("voe")) return await this.voe(url, prefix);
         if (h.includes("filemoon")) return (await filemoonExtractor(url, prefix, "")) || [];
         if (h.includes("dood")) return (await doodExtractor(url, prefix)) || [];
         if (h.includes("vidmoly")) return await this.vidmoly(url, prefix);
@@ -198,8 +247,9 @@ class DefaultExtension extends MProvider {
             play: b.attr("data-play-url") || ""
         })).filter(e => e.play);
 
-        // Nur unterstützte Hoster, bevorzugte zuerst
-        const supported = ["voe", "filemoon", "dood", "vidmoly", "streamtape"];
+        // Nur unterstützte Hoster, bevorzugte zuerst. Doodstream fehlt bewusst: dessen CDN
+        // nimmt Verbindungen an und antwortet nie, der Player wartet dann endlos.
+        const supported = ["voe", "vidmoly", "filemoon", "streamtape"];
         const score = e => (e.lang.includes(prefLang) ? 0 : 2) + (e.host.toLowerCase() === prefHost.toLowerCase() ? 0 : 1);
         const candidates = entries
             .filter(e => supported.some(s => e.host.toLowerCase().includes(s)))
@@ -253,8 +303,8 @@ class DefaultExtension extends MProvider {
                     title: "Bevorzugter Hoster",
                     summary: "",
                     valueIndex: 0,
-                    entries: ["VOE", "Filemoon", "Vidmoly", "Doodstream"],
-                    entryValues: ["VOE", "Filemoon", "Vidmoly", "Doodstream"]
+                    entries: ["VOE", "Vidmoly", "Filemoon"],
+                    entryValues: ["VOE", "Vidmoly", "Filemoon"]
                 }
             },
             {
