@@ -7,7 +7,7 @@ const mangayomiSources = [{
     "typeSource": "single",
     "itemType": 1,
     "isNsfw": false,
-    "version": "1.0.2",
+    "version": "1.0.3",
     "dateFormat": "",
     "dateFormatLocale": "",
     "pkgPath": "anime/src/de/aniworld_neu.js"
@@ -169,8 +169,10 @@ class DefaultExtension extends MProvider {
         const r = await this.client.get(url, { "Referer": this.source.baseUrl + "/" });
         const m = r.body.match(/file\s*:\s*["']([^"']+\.m3u8[^"']*)["']/);
         if (!m) return [];
+        // Mangayomi lädt HLS nur herunter, wenn url oder originalUrl auf ".m3u8" ENDET. Mit Token
+        // (?t=...) klappt sonst nur das Abspielen. Geladen wird weiterhin url.
         return [{
-            url: m[1], originalUrl: m[1], quality: `${prefix}Vidmoly`,
+            url: m[1], originalUrl: m[1].split(/[?#]/)[0], quality: `${prefix}Vidmoly`,
             headers: { "Referer": "https://vidmoly.net/", "Origin": "https://vidmoly.net" }
         }];
     }
@@ -221,7 +223,15 @@ class DefaultExtension extends MProvider {
         const data = JSON.parse(this.b64decode(reversed));
         const src = data.source || data.file || data.direct_access_url;
         if (!src) return [];
-        return [{ url: src, originalUrl: src, quality: `${prefix}VOE`, headers: { "Referer": origin + "/" } }];
+        const headers = { "Referer": origin + "/" };
+        const videos = [{ url: src, originalUrl: src, quality: `${prefix}VOE`, headers }];
+        // VOE-HLS hat getrennte Tonspur und Init-Segment, beides kann Mangayomis Downloader nicht.
+        // Die MP4 (480p) steht deshalb dahinter: Gestreamt wird der erste Eintrag, geladen die MP4.
+        const mp4 = data.direct_access_url;
+        if (mp4 && mp4 !== src && /\.mp4$/.test(mp4.split(/[?#]/)[0])) {
+            videos.push({ url: mp4, originalUrl: mp4, quality: `${prefix}VOE MP4 (Download)`, headers });
+        }
+        return videos;
     }
 
     async extract(host, url, prefix) {
